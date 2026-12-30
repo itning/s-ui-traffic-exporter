@@ -3,10 +3,14 @@ package main
 import (
 	"bytes"
 	"database/sql"
-	"log"
+	"errors"
 	"net/http"
+	"net/url"
 	"os"
+	"path/filepath"
 	"runtime"
+	"strings"
+	"time"
 
 	"github.com/alecthomas/kingpin/v2"
 	"github.com/prometheus/client_golang/prometheus"
@@ -19,64 +23,27 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const (
-	namespace = "name"
-	subsystem = "traffic"
-)
-
-var (
-	upBytesDesc = prometheus.NewDesc(
-		prometheus.BuildFQName(namespace, subsystem, "upload_bytes_total"),
-		"Total bytes uploaded by each name.",
-		[]string{"name", "enable"}, nil,
-	)
-
-	downBytesDesc = prometheus.NewDesc(
-		prometheus.BuildFQName(namespace, subsystem, "download_bytes_total"),
-		"Total bytes downloaded by each name.",
-		[]string{"name", "enable"}, nil,
-	)
-)
-
-type EmailTrafficCollector struct {
-	db *sql.DB
-}
-
-func (c *EmailTrafficCollector) Describe(ch chan<- *prometheus.Desc) {
-	ch <- upBytesDesc
-	ch <- downBytesDesc
-}
-
-func (c *EmailTrafficCollector) Collect(ch chan<- prometheus.Metric) {
-	rows, err := c.db.Query("SELECT name, up, down, enable FROM clients")
+// Read live WAL updates while keeping the S-UI database read-only on every connection.
+func openDatabase(path string) (*sql.DB, error) {
+	abs, err := filepath.Abs(path)
 	if err != nil {
-		log.Printf("Error querying database: %v", err)
-		return
+		return nil, err
 	}
-	defer rows.Close()
-
-	for rows.Next() {
-		var name string
-		var up, down int64
-		var enable bool
-
-		if err := rows.Scan(&name, &up, &down, &enable); err != nil {
-			log.Printf("Error scanning row: %v", err)
-			continue
-		}
-
-		enableStr := "false"
-		if enable {
-			enableStr = "true"
-		}
-
-		ch <- prometheus.MustNewConstMetric(upBytesDesc, prometheus.CounterValue, float64(up), name, enableStr)
-		ch <- prometheus.MustNewConstMetric(downBytesDesc, prometheus.CounterValue, float64(down), name, enableStr)
+	path = filepath.ToSlash(abs)
+	if !strings.HasPrefix(path, "/") { // Drive letter on Windows.
+		path = "/" + path
 	}
-
-	if err := rows.Err(); err != nil {
-		log.Printf("Error iterating rows: %v", err)
+	dsn := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(500)"}
+	db, err := sql.Open("sqlite", dsn.String())
+	if err != nil {
+		return nil, err
 	}
+	db.SetMaxOpenConns(4)
+	if err := db.Ping(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return db, nil
 }
 
 func IsSQLiteFile(filePath string) (bool, error) {
@@ -123,7 +90,7 @@ func main() {
 		return
 	}
 
-	db, err := sql.Open("sqlite", *dbPath)
+	db, err := openDatabase(*dbPath)
 	if err != nil {
 		logger.Error("Failed to open database", "error", err)
 		return
@@ -136,30 +103,44 @@ func main() {
 	collector := &EmailTrafficCollector{db: db}
 	prometheus.MustRegister(collector)
 
-	http.Handle(*metricsPath, promhttp.Handler())
-	if *metricsPath != "/" {
+	mux, err := exporterHandler(db, *metricsPath, promhttp.Handler())
+	if err != nil {
+		logger.Error("Failed to create HTTP handler", "error", err)
+		os.Exit(1)
+	}
+	server := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	if err := web.ListenAndServe(server, toolkitFlags, logger); err != nil {
+		logger.Error("Server failed to start", "error", err)
+		os.Exit(1)
+	}
+}
+
+func exporterHandler(db *sql.DB, metricsPath string, metrics http.Handler) (http.Handler, error) {
+	const trafficPath = "/api/v1/traffic"
+	if metricsPath == trafficPath {
+		return nil, errors.New("metrics path conflicts with the traffic API")
+	}
+	mux := http.NewServeMux()
+	mux.Handle(metricsPath, metrics)
+	mux.Handle(trafficPath, trafficHandler{db: db})
+	if metricsPath != "/" {
 		landingConfig := web.LandingConfig{
 			Name:        "s-ui Traffic Exporter",
 			Description: "Exports name traffic statistics from s-ui SQLite DB",
 			Version:     version.Info(),
 			Links: []web.LandingLinks{
 				{
-					Address: *metricsPath,
+					Address: metricsPath,
 					Text:    "Metrics",
 				},
 			},
 		}
 		landingPage, err := web.NewLandingPage(landingConfig)
 		if err != nil {
-			logger.Error("Failed to create landing page", "error", err)
-			os.Exit(1)
+			return nil, err
 		}
-		http.Handle("/", landingPage)
+		mux.Handle("/", landingPage)
 	}
 
-	server := &http.Server{}
-	if err := web.ListenAndServe(server, toolkitFlags, logger); err != nil {
-		logger.Error("Server failed to start", "error", err)
-		os.Exit(1)
-	}
+	return mux, nil
 }

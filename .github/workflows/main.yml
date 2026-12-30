@@ -67,7 +67,7 @@ jobs:
                    -X 'github.com/prometheus/common/version.BuildUser=github-actions' \
                    -X 'github.com/prometheus/common/version.BuildDate=${{ steps.git.outputs.build_date }}'"
           
-          go build -ldflags "$LDFLAGS" -o $OUTPUT_FILE main.go
+          go build -ldflags "$LDFLAGS" -o "$OUTPUT_FILE" .
           echo "output_file=$OUTPUT_FILE" >> $GITHUB_ENV
 
       - name: Upload Release Asset
